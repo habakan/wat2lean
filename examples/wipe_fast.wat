@@ -1,0 +1,11 @@
+(module
+  (memory 1)
+  ;;@ param 0: ptr(0)
+  ;;@ param 1: len(0)
+  (func (param i32 i32)
+    (local.get 0)
+    (i32.const 0)
+    (local.get 1)
+    (memory.fill)
+  )
+)

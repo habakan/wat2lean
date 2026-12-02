@@ -1,5 +1,7 @@
 (module
   (memory 1)
+  ;;@ param 0: ptr(0)
+  ;;@ param 1: len(0)
   (func (param i32 i32)
     (loop
       (local.get 1)

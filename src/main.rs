@@ -114,6 +114,8 @@ fn run() -> Result<(), String> {
         ));
     }
 
+    let contract = parse_contract_annotations(&source, function_line, function)?;
+
     for definition in definitions {
         println!("{definition}");
     }
@@ -122,6 +124,18 @@ fn run() -> Result<(), String> {
         locals.len(),
         format_list(&body)
     );
+    if let Some(contract) = contract {
+        println!();
+        println!(
+            "def {top_name}Contract : WasmCode.TypeCheck.Contract :=\n  ⟨[{}], {}⟩",
+            contract.params.join(", "),
+            contract.slices
+        );
+        println!();
+        println!(
+            "theorem {top_name}_checked :\n    WasmCode.TypeCheck.checkFunc {top_name}Contract {top_name} = true := by\n  rfl"
+        );
+    }
     Ok(())
 }
 
@@ -523,5 +537,126 @@ fn located(path: &Path, source: &str, span: Option<Span>, message: &str) -> Stri
             format!("{}:{}:{}: {message}", path.display(), line + 1, column + 1)
         }
         None => format!("{}: {message}", path.display()),
+    }
+}
+
+struct ParsedContract {
+    params: Vec<String>,
+    slices: usize,
+}
+
+fn func_param_count(function: &wast::core::Func) -> Option<usize> {
+    function.ty.inline.as_ref().map(|ft| ft.params.len())
+}
+
+fn parse_contract_annotations(
+    source: &str,
+    function_line: usize,
+    function: &wast::core::Func,
+) -> Result<Option<ParsedContract>, String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut raw = Vec::new();
+    let mut line = function_line;
+    while line > 0 {
+        line -= 1;
+        let trimmed = lines[line].trim();
+        if let Some(rest) = trimmed.strip_prefix(";;@") {
+            raw.push((line + 1, rest.trim()));
+        } else {
+            break;
+        }
+    }
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.reverse();
+
+    let mut param_map = BTreeMap::new();
+    let mut slices = 0usize;
+    for (line_no, ann) in raw {
+        let body = ann.strip_prefix("param").map(str::trim).ok_or_else(|| {
+            format!("line {line_no}: unsupported annotation `;;@ {ann}` (expected `param <idx>: <ty>`)")
+        })?;
+        let (idx_str, ty_str) = body.split_once(':').ok_or_else(|| {
+            format!("line {line_no}: expected `param <idx>: <ty>` in `;;@ {ann}`")
+        })?;
+        let idx = idx_str.trim().parse::<usize>().map_err(|_| {
+            format!("line {line_no}: invalid parameter index `{}`", idx_str.trim())
+        })?;
+        let (lean_ty, slice_id) = parse_val_ty(ty_str.trim(), line_no)?;
+        if let Some(id) = slice_id {
+            slices = slices.max(id + 1);
+        }
+        if param_map.insert(idx, lean_ty).is_some() {
+            return Err(format!("line {line_no}: duplicate annotation for param {idx}"));
+        }
+    }
+
+    let max_idx = param_map.keys().next_back().copied().unwrap_or(0);
+    let param_count = match func_param_count(function) {
+        Some(n) => {
+            if max_idx >= n {
+                return Err(format!(
+                    "annotation references param {max_idx}, but function only has {n} parameter(s)"
+                ));
+            }
+            n
+        }
+        None => max_idx + 1,
+    };
+
+    let params = (0..param_count)
+        .map(|i| param_map.remove(&i).unwrap_or_else(|| ".u32".to_owned()))
+        .collect();
+    Ok(Some(ParsedContract { params, slices }))
+}
+
+fn parse_val_ty(text: &str, line_no: usize) -> Result<(String, Option<usize>), String> {
+    if text == "u32" {
+        return Ok((".u32".to_owned(), None));
+    }
+    if let Some(inner) = text.strip_prefix("const(").and_then(|s| s.strip_suffix(')')) {
+        let n = inner.trim().parse::<u32>().map_err(|_| {
+            format!("line {line_no}: invalid const value `{}`", inner.trim())
+        })?;
+        return Ok((format!(".const {n}"), None));
+    }
+    if let Some(inner) = text.strip_prefix("ptr(").and_then(|s| s.strip_suffix(')')) {
+        let id = inner.trim().parse::<usize>().map_err(|_| {
+            format!("line {line_no}: invalid slice id `{}`", inner.trim())
+        })?;
+        return Ok((format!(".ptr {id}"), Some(id)));
+    }
+    if let Some(inner) = text.strip_prefix("len(").and_then(|s| s.strip_suffix(')')) {
+        let id = inner.trim().parse::<usize>().map_err(|_| {
+            format!("line {line_no}: invalid slice id `{}`", inner.trim())
+        })?;
+        return Ok((format!(".len {id}"), Some(id)));
+    }
+    Err(format!(
+        "line {line_no}: unsupported type `{text}` (expected `u32`, `const(n)`, `ptr(id)`, or `len(id)`)"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_val_ty_variants() {
+        assert_eq!(parse_val_ty("u32", 1).unwrap(), (".u32".to_owned(), None));
+        assert_eq!(
+            parse_val_ty("const(1)", 1).unwrap(),
+            (".const 1".to_owned(), None)
+        );
+        assert_eq!(
+            parse_val_ty("ptr(0)", 1).unwrap(),
+            (".ptr 0".to_owned(), Some(0))
+        );
+        assert_eq!(
+            parse_val_ty("len(2)", 1).unwrap(),
+            (".len 2".to_owned(), Some(2))
+        );
+        assert!(parse_val_ty("unknown", 1).is_err());
     }
 }
